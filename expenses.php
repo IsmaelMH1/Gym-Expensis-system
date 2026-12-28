@@ -1,272 +1,152 @@
 <?php
 require "db.php";
 require "auth.php";
+require "helpers.php";
 require_login();
 
-$pageTitle  = "Record Expenses";
-$activeMenu = "add";
+/* ========= ADD, EDIT, DELETE ========= */
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+  $field = fn($name) => is_string($_POST[$name] ?? null) ? trim($_POST[$name]) : "";
+  $action = $field("action");
+  $id = (int)$field("id");
 
-function money($n){ return number_format((float)$n, 2); }
+  if (!csrf_ok()) {
+    flash("Your session ended before this was saved. Please try again.", "bad");
+  } elseif ($action === "delete") {
+    $stmt = $pdo->prepare("DELETE FROM expenses WHERE id = ?");
+    $stmt->execute([$id]);
+    flash("Expense deleted");
+  } else {
+    $date = DateTime::createFromFormat("!Y-m-d", $field("expense_date"));
+    $validDate = $date && $date->format("Y-m-d") === $field("expense_date");
+    $amount = $field("amount");
+    $validAmount = is_numeric($amount) && round((float)$amount, 2) > 0 && (float)$amount < 100000000;
+    $category = $field("category");
+    $note = $field("note");
 
-$msg = "";
-$msgType = "";
-
-/* ========= DELETE ========= */
-if (isset($_GET["delete"])) {
-  $id = (int)$_GET["delete"];
-  $stmt = $pdo->prepare("DELETE FROM expenses WHERE id = ?");
-  $stmt->execute([$id]);
-  header("Location: add.php");
+    if (!$validDate || !$validAmount || $category === "" || mb_strlen($category) > 100 || mb_strlen($note) > 255) {
+      flash("Not saved. Enter a category, an amount above 0 and a real date.", "bad");
+    } else {
+      $values = [$date->format("Y-m-d"), round((float)$amount, 2), $category, $note === "" ? null : $note];
+      if ($action === "update" && $id > 0) {
+        $stmt = $pdo->prepare("UPDATE expenses SET expense_date=?, amount=?, category=?, note=? WHERE id=?");
+        $stmt->execute([...$values, $id]);
+        flash("Changes saved");
+      } else {
+        $stmt = $pdo->prepare("INSERT INTO expenses (expense_date, amount, category, note) VALUES (?, ?, ?, ?)");
+        $stmt->execute($values);
+        flash("Expense added");
+      }
+      $_GET = ["month" => $date->format("Y-m")]; // show the month that has this expense
+    }
+  }
+  header("Location: expenses.php?month=" . chosen_month());
   exit;
 }
 
-/* ========= UPDATE (EDIT SAVE) ========= */
-if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["action"]) && $_POST["action"] === "update") {
-  $id       = (int)($_POST["id"] ?? 0);
-  $date     = $_POST["expense_date"] ?? date("Y-m-d");
-  $amount   = $_POST["amount"] ?? "";
-  $category = trim($_POST["category"] ?? "");
-  $note     = trim($_POST["note"] ?? "");
+/* ========= FILTERS ========= */
+$month = chosen_month();
+[$start, $end] = month_range($month);
+$text = fn($name) => is_string($_GET[$name] ?? null) ? trim($_GET[$name]) : "";
+$search = $text("q");
+$category = $text("category");
 
-  if ($id > 0 && $date && is_numeric($amount) && $amount > 0 && $category !== "") {
-    $stmt = $pdo->prepare("UPDATE expenses SET expense_date=?, amount=?, category=?, note=? WHERE id=?");
-    $stmt->execute([$date, $amount, $category, $note ?: null, $id]);
-    header("Location: add.php");
-    exit;
-  } else {
-    $msg = "Please fill valid values before saving.";
-    $msgType = "error";
-  }
+$where = "expense_date BETWEEN ? AND ?";
+$values = [$start, $end];
+if ($category !== "") {
+  $where .= " AND category = ?";
+  $values[] = $category;
 }
-
-/* ========= ADD ========= */
-if ($_SERVER["REQUEST_METHOD"] === "POST" && (!isset($_POST["action"]) || $_POST["action"] === "add")) {
-  $date     = $_POST["expense_date"] ?? date("Y-m-d");
-  $amount   = $_POST["amount"] ?? "";
-  $category = trim($_POST["category"] ?? "");
-  $note     = trim($_POST["note"] ?? "");
-
-  if ($date && is_numeric($amount) && $amount > 0 && $category !== "") {
-    $stmt = $pdo->prepare("INSERT INTO expenses (expense_date, amount, category, note) VALUES (?, ?, ?, ?)");
-    $stmt->execute([$date, $amount, $category, $note ?: null]);
-    header("Location: add.php");
-    exit;
-  } else {
-    $msg = "Please fill valid values before adding.";
-    $msgType = "error";
-  }
+if ($search !== "") {
+  $where .= " AND (category LIKE ? OR note LIKE ?)";
+  $like = "%" . addcslashes($search, "%_\\") . "%";
+  array_push($values, $like, $like);
 }
-
-/* ========= LIST (latest first) ========= */
-$stmt = $pdo->query("SELECT id, expense_date, category, amount, note FROM expenses ORDER BY expense_date DESC, id DESC");
+$stmt = $pdo->prepare("SELECT id, expense_date, category, amount, note FROM expenses WHERE $where ORDER BY expense_date DESC, id DESC");
+$stmt->execute($values);
 $rows = $stmt->fetchAll();
 
-/* ========= CSV EXPORT ========= */
-if (isset($_GET["export"]) && $_GET["export"] === "csv") {
-  header('Content-Type: text/csv; charset=utf-8');
-  header('Content-Disposition: attachment; filename=fitness-one-expenses.csv');
-
-  $out = fopen("php://output", "w");
-  fputcsv($out, ["Date", "Category", "Amount", "Note"]);
-  foreach ($rows as $r) {
-    fputcsv($out, [$r["expense_date"], $r["category"], money($r["amount"]), $r["note"] ?? ""]);
-  }
-  fclose($out);
-  exit;
+if (($_GET["export"] ?? "") === "csv") {
+  send_csv("expenses-$month.csv", ["Date", "Category", "Amount", "Note"],
+    array_map(fn($r) => [$r["expense_date"], $r["category"], (float)$r["amount"], $r["note"] ?? ""], $rows));
 }
 
+// Group by day, like a bank statement.
+$days = [];
+foreach ($rows as $r) $days[$r["expense_date"]][] = $r;
+
+$monthCategories = array_map("strval", array_keys(categories_between($pdo, $start, $end)));
+sort($monthCategories, SORT_NATURAL | SORT_FLAG_CASE);
+if ($category !== "" && !in_array($category, $monthCategories)) $monthCategories[] = $category;
+$filters = array_filter(["category" => $category, "q" => $search], fn($v) => $v !== "");
+
+$pageTitle  = "Expenses";
+$pageNote   = month_name($month);
+$activeMenu = "expenses";
+ob_start(); ?>
+<?= month_stepper($month, $filters) ?>
+<a class="button" href="?<?= e(http_build_query(["month" => $month, "export" => "csv"] + $filters)) ?>"><?= icon("download") ?>Export</a>
+<?php
+$pageActions = ob_get_clean();
 ob_start();
 ?>
+<section class="panel ledger">
+  <form class="filters" method="get">
+    <input type="hidden" name="month" value="<?= e($month) ?>">
+    <input type="search" name="q" value="<?= e($search) ?>" placeholder="Search category or note" aria-label="Search category or note">
+    <select name="category" aria-label="Category" data-submit>
+      <option value="">All categories</option>
+      <?php foreach ($monthCategories as $name): ?>
+        <option <?= $name === $category ? "selected" : "" ?>><?= e($name) ?></option>
+      <?php endforeach; ?>
+    </select>
+    <button class="button" type="submit">Search</button>
+    <?php if ($filters): ?><a class="more" href="?month=<?= e($month) ?>">Clear</a><?php endif; ?>
+    <p class="found"><?= count($rows) ?> <?= count($rows) === 1 ? "expense" : "expenses" ?><strong><?= money(array_sum(array_column($rows, "amount"))) ?></strong></p>
+  </form>
 
-<?php if($msg): ?>
-  <div class="alert <?= htmlspecialchars($msgType) ?>"><?= htmlspecialchars($msg) ?></div>
-<?php endif; ?>
+  <?php if (!$rows): ?>
+    <p class="none"><?= $filters ? "Nothing matches in " . e(month_name($month)) . "." : "No expenses in " . e(month_name($month)) . ". Use “Add expense” to record one." ?></p>
+  <?php endif; ?>
 
-<!-- Header Card -->
-<div class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-    <div>
-      <h3><i class="fa fa-receipt"></i> Record Expenses</h3>
-      <div class="small">Add a daily expense record</div>
-    </div>
+  <?php foreach ($days as $day => $list): ?>
+    <section class="day">
+      <h2>
+        <time datetime="<?= e($day) ?>"><?= $day === date("Y-m-d") ? "Today" : date("l", strtotime($day)) ?> <span><?= date("j F", strtotime($day)) ?></span></time>
+        <span class="amount"><?= money(array_sum(array_column($list, "amount"))) ?></span>
+      </h2>
+      <ul class="entries">
+        <?php foreach ($list as $r): ?>
+          <li>
+            <strong><?= e($r["category"]) ?></strong>
+            <span class="note"><?= e($r["note"]) ?></span>
+            <span class="amount"><?= money($r["amount"]) ?></span>
+            <span class="tools">
+              <button type="button" class="icon-button" title="Edit" aria-label="Edit <?= e($r["category"]) ?>, <?= money($r["amount"]) ?>"
+                data-edit="<?= e(json_encode($r)) ?>"><?= icon("edit") ?></button>
+              <button type="button" class="icon-button remove" title="Delete" aria-label="Delete <?= e($r["category"]) ?>, <?= money($r["amount"]) ?>"
+                data-delete="<?= (int)$r["id"] ?>" data-text="<?= e($r["category"]) ?>, <?= money($r["amount"]) ?> on <?= date("j F Y", strtotime($day)) ?>"><?= icon("delete") ?></button>
+            </span>
+          </li>
+        <?php endforeach; ?>
+      </ul>
+    </section>
+  <?php endforeach; ?>
+</section>
 
-    <a class="btn primary sm" href="add.php?export=csv">
-      <i class="fa fa-file-csv"></i> Export CSV
-    </a>
-  </div>
-</div>
-
-<!-- Add Form -->
-<div class="table-card" style="margin-bottom:14px;">
-  <form method="post" autocomplete="off">
-    <input type="hidden" name="action" value="add">
-    <div class="form-row">
-      <div>
-        <input name="category" placeholder="Expense (Category) e.g. Staff, Rent..." required>
-      </div>
-
-      <div>
-        <input name="amount" type="number" step="0.01" placeholder="Amount" required>
-      </div>
-
-      <div>
-        <input name="note" placeholder="Note (optional)">
-      </div>
-
-      <div>
-        <input name="expense_date" type="date" value="<?= date('Y-m-d') ?>" required>
-      </div>
-
-      <div>
-        <button class="btn primary sm" type="submit"><i class="fa fa-plus"></i> Add</button>
-      </div>
+<dialog id="deleteDialog" aria-labelledby="deleteTitle">
+  <form method="post" action="expenses.php?month=<?= e($month) ?>">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action" value="delete">
+    <input type="hidden" name="id">
+    <h2 id="deleteTitle">Delete this expense?</h2>
+    <p><span data-text></span>. This cannot be undone.</p>
+    <div class="dialog-actions">
+      <button type="button" class="button" data-close>Cancel</button>
+      <button type="submit" class="button danger">Delete expense</button>
     </div>
   </form>
-</div>
-
-<!-- Table -->
-<div class="table-card">
-  <input id="filter" class="filter" placeholder="Filter category..." />
-
-  <div class="table-responsive" style="margin-top:14px;">
-    <table class="table-clean" id="expTable">
-      <thead>
-        <tr>
-          <th style="width:70px;">#</th>
-          <th style="width:140px;">Date</th>
-          <th>Category</th>
-          <th class="text-right" style="width:150px;">Amount</th>
-          <th>Note</th>
-          <th style="width:160px;" class="text-right">Action</th>
-        </tr>
-      </thead>
-      <tbody>
-        <?php if(!$rows): ?>
-          <tr><td colspan="6" class="small">No expenses yet.</td></tr>
-        <?php else: ?>
-          <?php foreach($rows as $i => $r): ?>
-            <tr
-              data-id="<?= (int)$r["id"] ?>"
-              data-date="<?= htmlspecialchars($r["expense_date"]) ?>"
-              data-category="<?= htmlspecialchars($r["category"]) ?>"
-              data-amount="<?= htmlspecialchars($r["amount"]) ?>"
-              data-note="<?= htmlspecialchars($r["note"] ?? "") ?>"
-            >
-              <td><?= $i+1 ?></td>
-              <td><?= htmlspecialchars($r["expense_date"]) ?></td>
-              <td><?= htmlspecialchars($r["category"]) ?></td>
-              <td class="text-right"><?= money($r["amount"]) ?></td>
-              <td><?= htmlspecialchars($r["note"] ?? "-") ?></td>
-
-              <td class="text-right" style="white-space:nowrap;">
-                <button type="button" class="btn ghost sm js-edit">
-                  <i class="fa fa-pen"></i> Edit
-                </button>
-
-                <a class="btn red sm" style="text-decoration:none"
-                   href="add.php?delete=<?= (int)$r["id"] ?>"
-                   onclick="return confirm('Delete this expense?')">
-                  Delete
-                </a>
-              </td>
-            </tr>
-          <?php endforeach; ?>
-        <?php endif; ?>
-      </tbody>
-    </table>
-  </div>
-</div>
-
-<!-- ===== EDIT MODAL (same style like your photo) ===== -->
-<div class="modal" id="editModal" style="display:none;">
-  <div class="modal-content" style="max-width:760px;">
-    <div class="modal-header">Edit Expense</div>
-
-    <form method="post" id="editForm" autocomplete="off">
-      <input type="hidden" name="action" value="update">
-      <input type="hidden" name="id" id="e_id">
-
-      <div class="modal-body">
-        <div class="row" style="margin-top:6px">
-          <div class="col">
-            <label>Category</label>
-            <input name="category" id="e_category" required>
-          </div>
-          <div class="col">
-            <label>Amount</label>
-            <input name="amount" id="e_amount" type="number" step="0.01" required>
-          </div>
-        </div>
-
-        <div class="row" style="margin-top:12px">
-          <div class="col">
-            <label>Note</label>
-            <input name="note" id="e_note" placeholder="optional">
-          </div>
-        </div>
-
-        <div class="row" style="margin-top:12px">
-          <div class="col">
-            <label>Date</label>
-            <input name="expense_date" id="e_date" type="date" required>
-          </div>
-        </div>
-      </div>
-
-      <div class="modal-footer">
-        <button type="button" class="btn ghost" id="e_cancel">Cancel</button>
-        <button type="submit" class="btn primary">Save</button>
-      </div>
-    </form>
-  </div>
-</div>
-
-<script>
-// live filter
-document.getElementById('filter')?.addEventListener('input', (e)=>{
-  const q = e.target.value.toLowerCase();
-  document.querySelectorAll('#expTable tbody tr').forEach(tr=>{
-    tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
-  });
-});
-
-// modal helpers
-const modal = document.getElementById('editModal');
-const e_id = document.getElementById('e_id');
-const e_category = document.getElementById('e_category');
-const e_amount = document.getElementById('e_amount');
-const e_note = document.getElementById('e_note');
-const e_date = document.getElementById('e_date');
-
-function openModal(){
-  modal.style.display = 'flex';
-}
-function closeModal(){
-  modal.style.display = 'none';
-}
-
-// open edit modal with row data
-document.querySelectorAll('.js-edit').forEach(btn=>{
-  btn.addEventListener('click', ()=>{
-    const tr = btn.closest('tr');
-    e_id.value = tr.dataset.id;
-    e_category.value = tr.dataset.category || '';
-    e_amount.value = tr.dataset.amount || '';
-    e_note.value = tr.dataset.note || '';
-    e_date.value = tr.dataset.date || '';
-    openModal();
-  });
-});
-
-// close modal
-document.getElementById('e_cancel').addEventListener('click', closeModal);
-
-// click outside closes
-modal.addEventListener('click', (e)=>{
-  if(e.target === modal) closeModal();
-});
-</script>
-
+</dialog>
 <?php
 $content = ob_get_clean();
 include "layout.php";

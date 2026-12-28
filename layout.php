@@ -1,96 +1,76 @@
 <?php
-
-
-if (!isset($pageTitle)) $pageTitle = "Fitness One Gym Expenses";
-if (!isset($activeMenu)) $activeMenu = "dashboard";
+// The frame around every page. A page sets $pageTitle, $pageNote, $activeMenu, $content
+// and, when it needs them, $pageActions and $scripts.
+$message = $_SESSION["flash"] ?? null;
+unset($_SESSION["flash"]);
+$knownCategories = $pdo->query("SELECT DISTINCT category FROM expenses ORDER BY category")->fetchAll(PDO::FETCH_COLUMN);
+$menu = [
+  "overview" => ["index.php", "overview", "Overview"],
+  "expenses" => ["expenses.php", "list", "Expenses"],
+  "monthly"  => ["monthly.php", "report", "Monthly report"],
+];
 ?>
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title><?= htmlspecialchars($pageTitle) ?></title>
-
-  
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"/>
-  <link rel="stylesheet" href="styles.css"/>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><?= e($pageTitle) ?>, Fitness One Gym</title>
+  <link rel="icon" href="assets/logo.svg">
+  <link rel="stylesheet" href="assets/styles.css">
 </head>
 <body>
-
-<div class="app">
- 
-  <aside class="sidebar" id="sidebar">
-    <div class="brand">
-      <div class="logo">F1G</div>
-      <div>
-       <div class="brand-title">
-  <?= htmlspecialchars($_SESSION["username"] ?? "User") ?>
-</div>
-
-        <div class="brand-sub">Fitness One Gym • Expenses</div>
-      </div>
-    </div>
-
-    <nav class="nav">
-      <a class="nav-link <?= $activeMenu==='dashboard'?'active':'' ?>" href="index.php">
-        <span><i class="fa fa-gauge"></i> Dashboard</span>
-      </a>
-
-      <a class="nav-link <?= $activeMenu==='add'?'active':'' ?>" href="add.php">
-        <span><i class="fa fa-plus"></i> Add Expense</span>
-      </a>
-
-      <a class="nav-link <?= $activeMenu==='monthly'?'active':'' ?>" href="monthly.php">
-        <span><i class="fa fa-chart-bar"></i> Monthly Report</span>
-      </a>
-
-      <hr class="nav-hr">
-<a href="logout.php" class="nav-link sidebar-logout">
-  <span><i class="fa fa-sign-out-alt"></i> Logout</span>
-</a>
-
-
+<div class="layout">
+  <aside>
+    <a class="brand" href="index.php"><img src="assets/logo.svg" alt="" width="38" height="38"><span><strong>Fitness One Gym</strong>Expenses</span></a>
+    <nav aria-label="Main">
+      <?php foreach ($menu as $key => [$file, $iconName, $label]): ?>
+        <a href="<?= $file ?>" <?= $activeMenu === $key ? 'aria-current="page"' : "" ?>><?= icon($iconName) ?><?= $label ?></a>
+      <?php endforeach; ?>
     </nav>
+    <form class="account" method="post" action="logout.php">
+      <?= csrf_field() ?>
+      <span><?= e($_SESSION["username"]) ?></span>
+      <button type="submit" class="icon-button" title="Log out" aria-label="Log out"><?= icon("out") ?></button>
+    </form>
   </aside>
 
- 
-  <main class="main">
-    <header class="header">
-      <div class="header-left">
-        <button class="hamburger" id="menuBtn" type="button" aria-label="Toggle menu">
-          <i class="fa fa-bars"></i>
-        </button>
-        <div class="header-title"><?= htmlspecialchars($pageTitle) ?></div>
-      </div>
-
-      <div class="header-right">
-        <div class="header-note">Fitness One Gym • © 2026</div>
+  <main>
+    <header class="page-head">
+      <div><h1><?= e($pageTitle) ?></h1><p><?= e($pageNote) ?></p></div>
+      <div class="page-actions">
+        <?= $pageActions ?? "" ?>
+        <button type="button" class="button primary" data-add><?= icon("plus") ?>Add expense</button>
       </div>
     </header>
-
-    <div class="container">
-      <?= $content ?? "" ?>
-    </div>
-
-    <footer class="footer">
-      Fitness One Gym — Expenses • <span id="year"></span>
-    </footer>
+    <?php if ($message): ?><p class="message <?= e($message["type"]) ?>" role="status"><?= e($message["text"]) ?></p><?php endif; ?>
+    <?= $content ?>
   </main>
 </div>
 
-<script src="script.js"></script>
-<script>
- 
-  const btn = document.getElementById("menuBtn");
-  const sb = document.getElementById("sidebar");
-  btn?.addEventListener("click", ()=> sb.classList.toggle("open"));
+<dialog id="expenseDialog" aria-labelledby="expenseTitle">
+  <form method="post" action="expenses.php" autocomplete="off">
+    <?= csrf_field() ?>
+    <input type="hidden" name="action">
+    <input type="hidden" name="id">
+    <h2 id="expenseTitle">Add expense</h2>
+    <label class="amount-field">Amount
+      <span><?= e($config["CURRENCY"]) ?><input name="amount" type="number" inputmode="decimal" step="0.01" min="0.01" max="99999999.99" placeholder="0.00" required></span>
+    </label>
+    <div class="pair">
+      <label>Category<input name="category" list="categories" maxlength="100" placeholder="Rent" required></label>
+      <label>Date<input name="expense_date" type="date" data-today="<?= date("Y-m-d") ?>" required></label>
+    </div>
+    <label>Note, optional<input name="note" maxlength="255"></label>
+    <datalist id="categories"><?php foreach ($knownCategories as $name): ?><option value="<?= e($name) ?>"><?php endforeach; ?></datalist>
+    <div class="dialog-actions">
+      <button type="button" class="button" data-close>Cancel</button>
+      <button type="submit" class="button primary" data-save>Add expense</button>
+    </div>
+  </form>
+</dialog>
 
- 
-  const y = document.getElementById("year");
-  if(y) y.textContent = new Date().getFullYear();
-</script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-
-
+<?php foreach ($scripts ?? [] as $file): ?><script src="<?= e($file) ?>"></script><?php endforeach; ?>
+<script src="assets/app.js"></script>
 </body>
 </html>
