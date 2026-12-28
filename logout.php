@@ -1,5 +1,9 @@
 <?php
-if (session_status() === PHP_SESSION_NONE) session_start();
-session_destroy();
+require "auth.php";
+
+if ($_SERVER["REQUEST_METHOD"] === "POST" && csrf_ok()) {
+  $_SESSION = [];
+  session_destroy();
+}
 header("Location: login.php");
 exit;
