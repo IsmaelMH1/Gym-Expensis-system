@@ -13,6 +13,7 @@ try {
       PDO::ATTR_EMULATE_PREPARES => false,
     ]
   );
+  if (!$pdo->query("SHOW TABLES LIKE 'budgets'")->fetch()) require __DIR__ . "/upgrade.php";
 } catch (PDOException $e) {
   // The details go to the server log, not to the visitor.
   error_log("Database connection failed: " . $e->getMessage());
